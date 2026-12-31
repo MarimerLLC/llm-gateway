@@ -122,23 +122,25 @@ public sealed class ChatRequest
     /// </summary>
     private static void CheckContent(JsonArray messages)
     {
-        foreach (var part in messages.OfType<JsonObject>().Select(m => m["content"]).OfType<JsonArray>().SelectMany(c => c).OfType<JsonObject>())
-            CheckPart(part);
+        foreach (var content in messages.OfType<JsonObject>().Select(m => m["content"]).OfType<JsonArray>())
+            Check("content", content);
 
-        static void CheckPart(JsonObject part)
+        static void Check(string name, JsonNode? node)
         {
-            foreach (var (name, value) in part)
+            switch (node)
             {
-                // {"image_url": {"url": "..."}} and the same for video and audio; some apps send the address alone.
-                if (value is JsonObject nested && nested["url"] is null && !IsLink(name))
-                    CheckPart(nested);
-                else if (value is not null && (IsLink(name) || value is JsonObject)
-                    && ((value is JsonObject o ? o["url"] : value) is not JsonValue v || !v.TryGetValue<string>(out var text) || !text.StartsWith("data:", StringComparison.OrdinalIgnoreCase)))
+                case JsonObject o:
+                    foreach (var (key, value) in o) Check(key, value);
+                    break;
+                case JsonArray a:
+                    foreach (var value in a) Check(name, value);
+                    break;
+                // Usually {"image_url": {"url": "..."}}, but some servers also take an address under other names, such as "image".
+                case JsonValue v when name != "text" && v.TryGetValue<string>(out var text) && !text.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                    && (name.EndsWith("url", StringComparison.OrdinalIgnoreCase) || text.Contains("://", StringComparison.Ordinal)):
                     throw new RequestException($"Links aren't fetched: send the media itself, as a 'data:' URL in '{name}'.", "messages");
             }
         }
-
-        static bool IsLink(string name) => name.EndsWith("url", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>JSON can escape half of a surrogate pair, which is not text and can't be written out again.</summary>

@@ -175,6 +175,18 @@ public sealed class GatewayTests
     }
 
     [TestMethod]
+    public async Task ASlowUploadDoesNotHoldUpOthers()
+    {
+        await using var gateway = new Gateway(Gateway.Replies(Reply), ("MaxConcurrentRequests", "1"), ("MaxWaitSeconds", "0"));
+        using var bob = gateway.Client(gateway.AddUser("bob"));
+        using var slow = new System.Net.Sockets.TcpClient();
+        await slow.ConnectAsync(gateway.Address.Host, gateway.Address.Port);
+        await slow.GetStream().WriteAsync(System.Text.Encoding.ASCII.GetBytes($"POST {Path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {gateway.AddUser("ann")}\r\nContent-Length: 100\r\n\r\n{{"));
+        await Task.Delay(500);
+        Assert.AreEqual(HttpStatusCode.OK, (await bob.PostAsync(Path, Gateway.Chat())).StatusCode);
+    }
+
+    [TestMethod]
     public async Task ARequestThatWaitsTooLongIsRefusedAndCountedApart()
     {
         var release = new TaskCompletionSource();
@@ -258,7 +270,8 @@ public sealed class GatewayTests
     [DataRow("""{"model":"m1","messages":[{"role":"user","content":"x\ud83d"}]}""", 400)]
     [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://10.0.0.1/"}}]}]}""", 400)]
     [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"image_url","image_url":"file:///etc/passwd"}]}]}""", 400)]
-    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"video_url","video_url":{}}]}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"image","image":"http://10.0.0.1/"}]}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"video","video":["http://10.0.0.1/"]}]}]}""", 400)]
     [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_url":"http://10.0.0.1/"}}]}]}""", 400)]
     [DataRow("""{"model":"m1","messages":[{"role":"tool","content":[{"type":"image","source":{"url":"http://10.0.0.1/"}}]}]}""", 400)]
     [DataRow("""{"model":"m1","messages":[],"stream":true,"stream_options":1}""", 400)]

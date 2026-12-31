@@ -14,6 +14,7 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
     public const string HttpClientName = "upstream";
 
     private readonly GatewayOptions _options = options.Value;
+    private readonly Limiter _arrivals = new(time);
 
     /// <summary>The user a request's key belongs to. Writes the refusal and returns null when there is none.</summary>
     public async Task<User?> AuthenticateAsync(HttpContext context)
@@ -49,33 +50,15 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         if (await IsOverDailyLimitAsync(context, user))
             return;
 
-        (IDisposable? Place, TimeSpan? Waited) entry;
-        try
+        // Bodies are read before the wait, so a slow upload doesn't hold a place others could use.
+        // This limit bounds how many one user can have in memory.
+        var most = user.MaxConcurrent == 0 ? 0 : user.MaxConcurrent + (_options.MaxWaitSeconds > 0 ? _options.MaxWaitingPerUser : 0);
+        using var arrival = (await _arrivals.EnterAsync(user.Id, most, 0, TimeSpan.Zero, 0, CancellationToken.None)).Place;
+        if (arrival is null)
         {
-            // The body is still unread, so a waiting request holds next to no memory.
-            entry = await limiter.EnterAsync(user.Id, user.MaxConcurrent, _options.MaxConcurrentRequests,
-                TimeSpan.FromSeconds(_options.MaxWaitSeconds), _options.MaxWaitingPerUser, context.RequestAborted);
-        }
-        catch (OperationCanceledException)
-        {
-            return;   // the user went away while waiting
-        }
-        using var place = entry.Place;
-        if (place is null)
-        {
-            await RefuseAsync(context, user, entry.Waited);
+            await RefuseAsync(context, user, "", null);
             return;
         }
-        // The key or the day's tokens may have run out in the meantime.
-        if (entry.Waited is not null)
-        {
-            if (await AuthenticateAsync(context) is not { } current)
-                return;
-            user = current;
-            if (await IsOverDailyLimitAsync(context, user))
-                return;
-        }
-        var now = time.GetUtcNow();
 
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } size)
             size.MaxRequestBodySize = _options.MaxRequestMegabytes * 1024L * 1024;
@@ -98,6 +81,29 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         {
             return;   // the user went away before the request was complete
         }
+
+        (IDisposable? Place, TimeSpan? Waited) entry;
+        try
+        {
+            entry = await limiter.EnterAsync(user.Id, user.MaxConcurrent, _options.MaxConcurrentRequests,
+                TimeSpan.FromSeconds(_options.MaxWaitSeconds), _options.MaxWaitingPerUser, context.RequestAborted);
+        }
+        catch (OperationCanceledException)
+        {
+            return;   // the user went away while waiting
+        }
+        using var place = entry.Place;
+        if (place is null)
+        {
+            await RefuseAsync(context, user, request.Model, entry.Waited);
+            return;
+        }
+        // The key or the day's tokens may have run out during the upload or the wait.
+        if (await AuthenticateAsync(context) is null || await IsOverDailyLimitAsync(context, user))
+            return;
+        if (context.RequestAborted.IsCancellationRequested)
+            return;   // nothing was sent, so nothing was used
+        var now = time.GetUtcNow();
 
         var tally = new Tally();
         var start = time.GetTimestamp();
@@ -136,13 +142,13 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         return true;
     }
 
-    private async Task RefuseAsync(HttpContext context, User user, TimeSpan? waited)
+    private async Task RefuseAsync(HttpContext context, User user, string model, TimeSpan? waited)
     {
         // Only those that waited are recorded. There can't be many, while a runaway script could be refused at once thousands of times.
         if (waited is { } wait)
         {
             logger.LogInformation("Refused {User}: no place came free in {Seconds:F1} s", user.Name, wait.TotalSeconds);
-            Save(user, new(user.Id, time.GetUtcNow(), TimeSpan.Zero, "", 0, 0, 0, false, "timeout", wait));
+            Save(user, new(user.Id, time.GetUtcNow(), TimeSpan.Zero, model, 0, 0, 0, false, "timeout", wait));
         }
         else
         {
