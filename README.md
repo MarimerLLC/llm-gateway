@@ -64,6 +64,8 @@ Environment variables, or `appsettings.json` with a `Gateway` section.
 ## Good to know
 
 - **A request over a limit is refused with a 429**, not queued. Most apps try again by themselves.
+- **Images and files must be inside the request**, as `data:` URLs. Links are refused, because some model servers
+  would fetch them, and that would let a user reach your network.
 - **Only standard request fields go through.** Engine-specific ones, such as priorities or adapters, are
   dropped, and a request may ask for one reply only (`n` must be 1).
 - **A request stopped partway is counted by estimate**, at about four characters to a token, because the

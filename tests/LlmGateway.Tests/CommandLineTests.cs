@@ -54,6 +54,13 @@ public sealed class CommandLineTests
     }
 
     [TestMethod]
+    public void ADatabaseThatCantBeOpenedIsExplained()
+    {
+        Assert.AreEqual(1, CommandLine.Run(["user", "list"], () => new Store(Path.Combine(_path, "missing", "x.db")), _output, _error));
+        StringAssert.StartsWith(_error.ToString(), "Can't use the database");
+    }
+
+    [TestMethod]
     public void SetChangesOnlyWhatIsNamed()
     {
         Run("user add ann --expires 2099-01-31 --concurrent 3 --daily-tokens 500");

@@ -38,6 +38,7 @@ public sealed class ChatRequest
         try
         {
             node = await JsonNode.ParseAsync(stream, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken: cancellationToken);
+            CheckText(node);
         }
         catch (JsonException)
         {
@@ -50,8 +51,11 @@ public sealed class ChatRequest
             throw new RequestException("'model' is required.", "model");
         if (!options.Models.Contains(model))
             throw new RequestException($"The model '{model}' does not exist or is not available to you.", "model", 404);
-        if (given["messages"] is not JsonArray)
+        if (given["messages"] is not JsonArray messages)
             throw new RequestException("'messages' must be a list.", "messages");
+        if (given["functions"] is not null || given["function_call"] is not null)
+            throw new RequestException("'functions' and 'function_call' are not supported; use 'tools' and 'tool_choice'.", "functions");
+        CheckContent(messages);
         // One request, one reply: several would count as one against the limit on requests at once.
         if (given["n"] is { } n && Integer(n, "n") != 1)
             throw new RequestException("Only one reply per request is available: 'n' must be 1.", "n");
@@ -111,6 +115,49 @@ public sealed class ChatRequest
         JsonValue v when v.TryGetValue<string>(out var text) => text.Length,
         _ => 0,
     };
+
+    /// <summary>
+    /// Media must come inside the request. Some model servers fetch a link they are given, which would
+    /// let a user reach whatever the server can.
+    /// </summary>
+    private static void CheckContent(JsonArray messages)
+    {
+        foreach (var part in messages.OfType<JsonObject>().Select(m => m["content"]).OfType<JsonArray>().SelectMany(c => c).OfType<JsonObject>())
+            CheckPart(part);
+
+        static void CheckPart(JsonObject part)
+        {
+            foreach (var (name, value) in part)
+            {
+                // {"image_url": {"url": "..."}} and the same for video and audio; some apps send the address alone.
+                if (value is JsonObject nested && nested["url"] is null && !IsLink(name))
+                    CheckPart(nested);
+                else if (value is not null && (IsLink(name) || value is JsonObject)
+                    && ((value is JsonObject o ? o["url"] : value) is not JsonValue v || !v.TryGetValue<string>(out var text) || !text.StartsWith("data:", StringComparison.OrdinalIgnoreCase)))
+                    throw new RequestException($"Links aren't fetched: send the media itself, as a 'data:' URL in '{name}'.", "messages");
+            }
+        }
+
+        static bool IsLink(string name) => name.EndsWith("url", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>JSON can escape half of a surrogate pair, which is not text and can't be written out again.</summary>
+    private static void CheckText(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                foreach (var (_, value) in o) CheckText(value);
+                break;
+            case JsonArray a:
+                foreach (var value in a) CheckText(value);
+                break;
+            case JsonValue v:
+                try { v.TryGetValue<string>(out _); }
+                catch (InvalidOperationException) { throw new RequestException("The request holds broken Unicode: half of a surrogate pair."); }
+                break;
+        }
+    }
 
     private static bool Boolean(JsonNode? node, string name) =>
         node is null ? false : node is JsonValue v && v.TryGetValue<bool>(out var value) ? value : throw new RequestException($"'{name}' must be true or false.", name);

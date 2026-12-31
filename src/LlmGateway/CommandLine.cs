@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Data.Sqlite;
 
 namespace LlmGateway;
 
@@ -76,6 +77,11 @@ public static class CommandLine
         catch (ArgumentException e)
         {
             error.WriteLine(e.Message);
+            return 1;
+        }
+        catch (SqliteException e)
+        {
+            error.WriteLine($"Can't use the database: {e.Message}");
             return 1;
         }
     }

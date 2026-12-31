@@ -50,7 +50,7 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         if (place is null)
         {
             context.Response.Headers.RetryAfter = "2";
-            await ErrorAsync(context, 429, $"Too many requests at once. You may have {user.MaxConcurrent} running, and the server may be busy with others. Try again shortly.", "rate_limit_exceeded");
+            await ErrorAsync(context, 429, "Too many requests at once, either yours or everyone's together. Try again shortly.", "rate_limit_exceeded");
             return;
         }
         var now = time.GetUtcNow();
@@ -79,9 +79,9 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
             await ErrorAsync(context, e.StatusCode, e.StatusCode == 413 ? $"The request is over {_options.MaxRequestMegabytes} MB." : "The request could not be read.", "invalid_request_error");
             return;
         }
-        catch (OperationCanceledException)
+        catch (Exception e) when (e is OperationCanceledException or IOException)
         {
-            return;
+            return;   // the user went away before the request was complete
         }
 
         var tally = new Tally();
@@ -96,7 +96,6 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         }
         catch (Exception e) when (e is HttpRequestException or IOException)
         {
-            tally.Status = "error";
             // The exception's text can name the model server's address, so it stays in the log.
             logger.LogWarning("The model server failed: {Message}", e.Message);
             if (context.Response.HasStarted)
@@ -124,7 +123,6 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
 
         if (!response.IsSuccessStatusCode)
         {
-            tally.Status = "error";
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden || (int)response.StatusCode < 400)
             {
                 // The gateway's own key or address is wrong. The user's key is fine, so don't say otherwise.
@@ -144,6 +142,7 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
             context.Response.Headers.CacheControl = "no-cache";
             context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
             await StreamAsync(body, context.Response.Body, request.WantsUsage, tally, context.RequestAborted);
+            tally.Status = "ok";
         }
         else
         {
@@ -152,6 +151,7 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
             var reply = buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
             tally.Read(reply.Span);
             await context.Response.Body.WriteAsync(reply, context.RequestAborted);
+            tally.Status = "ok";
         }
     }
 
@@ -186,6 +186,9 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
             lines.Clear();
             usageOnly = false;
         }
+        // The last event may come without its blank line.
+        if (lines.Length > 0 && (wantsUsage || !usageOnly))
+            await to.WriteAsync(Encoding.UTF8.GetBytes(lines.Append('\n').ToString()), cancellationToken);
         if (!finished)
             throw new IOException("The stream ended early.");
     }
@@ -222,7 +225,8 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
 /// <summary>What one request used, as far as the replies seen so far tell.</summary>
 public sealed class Tally
 {
-    public string Status { get; set; } = "ok";
+    /// <summary>An error until the reply has gone through whole.</summary>
+    public string Status { get; set; } = "error";
 
     /// <summary>Did the model server report its counts?</summary>
     public bool Counted { get; private set; }
@@ -266,7 +270,17 @@ public sealed class Tally
         return choices is null or { Count: 0 };
     }
 
-    private static int Length(JsonNode? node) => node is JsonValue v && v.TryGetValue<string>(out var text) ? text.Length : 0;
+    private static int Length(JsonNode? node)
+    {
+        try
+        {
+            return node is JsonValue v && v.TryGetValue<string>(out var text) ? text.Length : 0;
+        }
+        catch (InvalidOperationException)
+        {
+            return 1;   // half of a surrogate pair: a token can end inside a character
+        }
+    }
 
     private static long Number(JsonNode? node) => node is JsonValue v && v.TryGetValue<long>(out var value) ? value : 0;
 }

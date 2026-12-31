@@ -113,6 +113,26 @@ public sealed class GatewayTests
     }
 
     [TestMethod]
+    public async Task MediaInsideTheRequestGoesThrough()
+    {
+        await using var gateway = new Gateway(Gateway.Replies(Reply));
+        using var client = gateway.Client(gateway.AddUser());
+        const string body = """{"model":"m1","messages":[{"role":"user","content":[{"type":"text","text":"see http://example.com"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,AA=="}}]}]}""";
+        Assert.AreEqual(HttpStatusCode.OK, (await client.PostAsync(Path, Gateway.Json(body))).StatusCode);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(body), JsonNode.Parse(gateway.UpstreamBody!)));
+    }
+
+    [TestMethod]
+    public async Task AStreamMayHoldHalfACharacter_AndEndWithoutABlankLine()
+    {
+        const string stream = "data: {\"choices\":[{\"delta\":{\"content\":\"\\ud83d\"}}]}\n\ndata: [DONE]\n";
+        await using var gateway = new Gateway(Gateway.Replies(stream, type: "text/event-stream"));
+        using var client = gateway.Client(gateway.AddUser());
+        Assert.AreEqual(stream + "\n", await (await client.PostAsync(Path, Gateway.Chat(",\"stream\":true"))).Content.ReadAsStringAsync());
+        Assert.AreEqual(0, (await gateway.UsageAsync()).Errors);
+    }
+
+    [TestMethod]
     public async Task RequestsOverTheUsersOrTheWholeLimitAreRefused()
     {
         var release = new TaskCompletionSource();
@@ -175,6 +195,13 @@ public sealed class GatewayTests
     [DataRow("""{"model":"m1","messages":[],"n":4}""", 400)]
     [DataRow("""{"model":"m1","messages":[],"n":"1"}""", 400)]
     [DataRow("""{"model":"m1","messages":[],"stream":"yes"}""", 400)]
+    [DataRow("""{"model":"m1","messages":[],"functions":[]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":"x\ud83d"}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://10.0.0.1/"}}]}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"image_url","image_url":"file:///etc/passwd"}]}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"video_url","video_url":{}}]}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"user","content":[{"type":"file","file":{"file_url":"http://10.0.0.1/"}}]}]}""", 400)]
+    [DataRow("""{"model":"m1","messages":[{"role":"tool","content":[{"type":"image","source":{"url":"http://10.0.0.1/"}}]}]}""", 400)]
     [DataRow("""{"model":"m1","messages":[],"stream":true,"stream_options":1}""", 400)]
     public async Task ABadRequestIsRefusedWithAReason(string body, int status)
     {
