@@ -13,6 +13,7 @@ Its only package beyond ASP.NET Core is Microsoft's SQLite library.
   on the model server can be reached. `GET /health` answers without a key.
 - **A key per person**, stored only as a hash, with an optional expiry date and an off switch that works at once.
 - **Limits:** requests at once and tokens per day for each person, and requests at once overall.
+  Extra requests wait briefly, and people take turns.
 - **Usage:** when, how long, which model, and prompt, cached and reply tokens. **Prompts and replies are
   never stored or logged.**
 
@@ -56,6 +57,8 @@ Environment variables, or `appsettings.json` with a `Gateway` section.
 | `Gateway__UpstreamApiKey` | none | The model server's key |
 | `Gateway__Models__0`, `__1`, ... | required | Models users may name |
 | `Gateway__MaxConcurrentRequests` | 0, no limit | Requests at once over all users |
+| `Gateway__MaxWaitSeconds` | 15 | How long a request over a limit waits for its turn; 0 refuses it at once |
+| `Gateway__MaxWaitingPerUser` | 4 | How many of one person's requests may wait |
 | `Gateway__MaxOutputTokens` | 0, no limit | The most tokens one reply may have |
 | `Gateway__MaxRequestMegabytes` | 64 | The largest request, with its images and files |
 | `Gateway__UsageRetentionDays` | 90 | Older usage records are deleted; 0 keeps them |
@@ -63,7 +66,9 @@ Environment variables, or `appsettings.json` with a `Gateway` section.
 
 ## Good to know
 
-- **A request over a limit is refused with a 429**, not queued. Most apps try again by themselves.
+- **A request over the limit on requests at once waits up to 15 seconds**, then is refused with a 429. Most apps
+  try again by themselves. A free place goes to whoever has gone longest without one, so nobody can fill the queue.
+  An app shows nothing while it waits. `usage` says how many waited, for how long on average, and how many timed out.
 - **Images and files must be inside the request**, as `data:` URLs. Links are refused, because some model servers
   would fetch them, and that would let a user reach your network.
 - **Only standard request fields go through.** Engine-specific ones, such as priorities or adapters, are
@@ -73,7 +78,7 @@ Environment variables, or `appsettings.json` with a `Gateway` section.
 - **The daily token limit is checked before a request starts**, so the last one can go over.
 - **Everyone shares the model server's prompt cache.** Someone could in theory learn from response times that
   another person sent the same text. Share only with people you trust that far.
-- **Run one copy.** Requests at once are counted in memory.
+- **Run one copy.** Requests at once are counted, and wait, in memory.
 
 ## Develop
 

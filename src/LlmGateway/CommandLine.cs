@@ -126,9 +126,9 @@ public static class CommandLine
             output.WriteLine("No usage in that time.");
             return;
         }
-        output.WriteLine($"{"Name",-24} {"Requests",9} {"Prompt",14} {"Cached",14} {"Reply",12} {"Cancelled",9} {"Errors",7}");
+        output.WriteLine($"{"Name",-24} {"Requests",9} {"Prompt",14} {"Cached",14} {"Reply",12} {"Cancelled",9} {"Errors",7} {"Waited",7} {"Avg wait",8} {"Timed out",9}");
         foreach (var t in totals)
-            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{t.Name,-24} {t.Requests,9:N0} {t.PromptTokens,14:N0} {t.CachedTokens,14:N0} {t.CompletionTokens,12:N0} {t.Cancelled,9:N0} {t.Errors,7:N0}"));
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{t.Name,-24} {t.Requests,9:N0} {t.PromptTokens,14:N0} {t.CachedTokens,14:N0} {t.CompletionTokens,12:N0} {t.Cancelled,9:N0} {t.Errors,7:N0} {t.Waited,7:N0} {(t.Waited == 0 ? 0 : t.WaitedMilliseconds / 1000.0 / t.Waited),6:N1} s {t.TimedOut,9:N0}"));
         if (totals.Sum(t => t.Estimated) is > 0 and var estimated)
             output.WriteLine($"{estimated} of these ended before the server counted them; their tokens are estimates.");
     }

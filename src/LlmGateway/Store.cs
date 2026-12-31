@@ -8,12 +8,15 @@ namespace LlmGateway;
 /// <param name="DailyTokens">Prompt and reply tokens per UTC day; 0 is no limit.</param>
 public sealed record User(long Id, string Name, DateTimeOffset Created, DateTimeOffset? Expires, bool Disabled, int MaxConcurrent, long DailyTokens);
 
-/// <param name="Status"><c>ok</c>, <c>cancelled</c> (the user stopped it) or <c>error</c>.</param>
+/// <param name="Status"><c>ok</c>, <c>cancelled</c> (the user stopped it), <c>error</c> or <c>timeout</c> (no place came free, so it never started).</param>
 /// <param name="Estimated">The server never reported token counts, so these are worked out from the text's length.</param>
 public sealed record UsageRecord(long UserId, DateTimeOffset Started, TimeSpan Duration, string Model,
-    long PromptTokens, long CachedTokens, long CompletionTokens, bool Estimated, string Status);
+    long PromptTokens, long CachedTokens, long CompletionTokens, bool Estimated, string Status, TimeSpan Waited = default);
 
-public sealed record UsageTotal(string Name, long Requests, long PromptTokens, long CachedTokens, long CompletionTokens, long Cancelled, long Errors, long Estimated);
+/// <param name="Waited">Requests that had to wait for a place, including those that timed out.</param>
+/// <param name="TimedOut">Requests refused after waiting. <c>Requests</c> leaves them out.</param>
+public sealed record UsageTotal(string Name, long Requests, long PromptTokens, long CachedTokens, long CompletionTokens, long Cancelled, long Errors, long Estimated,
+    long Waited = 0, long WaitedMilliseconds = 0, long TimedOut = 0);
 
 /// <summary>
 /// Users and usage in one SQLite file. Keys are stored only as SHA-256 hashes; a key is 256 random
@@ -37,7 +40,7 @@ public sealed partial class Store
             CREATE TABLE IF NOT EXISTS usage (
                 id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users (id), started INTEGER NOT NULL,
                 duration_ms INTEGER NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL,
-                completion_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
+                completion_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, status TEXT NOT NULL, waited_ms INTEGER NOT NULL) STRICT;
             CREATE INDEX IF NOT EXISTS usage_by_user ON usage (user_id, started);
             CREATE INDEX IF NOT EXISTS usage_by_time ON usage (started);
             """);
@@ -93,11 +96,12 @@ public sealed partial class Store
     {
         using var db = Open();
         Execute(db, """
-            INSERT INTO usage (user_id, started, duration_ms, model, prompt_tokens, cached_tokens, completion_tokens, estimated, status)
-            VALUES ($user, $started, $duration, $model, $prompt, $cached, $completion, $estimated, $status)
+            INSERT INTO usage (user_id, started, duration_ms, model, prompt_tokens, cached_tokens, completion_tokens, estimated, status, waited_ms)
+            VALUES ($user, $started, $duration, $model, $prompt, $cached, $completion, $estimated, $status, $waited)
             """,
             ("$user", r.UserId), ("$started", r.Started.ToUnixTimeMilliseconds()), ("$duration", (long)r.Duration.TotalMilliseconds), ("$model", r.Model),
-            ("$prompt", r.PromptTokens), ("$cached", r.CachedTokens), ("$completion", r.CompletionTokens), ("$estimated", r.Estimated ? 1 : 0), ("$status", r.Status));
+            ("$prompt", r.PromptTokens), ("$cached", r.CachedTokens), ("$completion", r.CompletionTokens), ("$estimated", r.Estimated ? 1 : 0), ("$status", r.Status),
+            ("$waited", (long)r.Waited.TotalMilliseconds));
     }
 
     public long TokensSince(long userId, DateTimeOffset since)
@@ -112,14 +116,16 @@ public sealed partial class Store
     {
         using var db = Open();
         using var command = Command(db, """
-            SELECT u.name, COUNT(*), SUM(prompt_tokens), SUM(cached_tokens), SUM(completion_tokens),
-                   SUM(status = 'cancelled'), SUM(status = 'error'), SUM(estimated)
+            SELECT u.name, SUM(status <> 'timeout'), SUM(prompt_tokens), SUM(cached_tokens), SUM(completion_tokens),
+                   SUM(status = 'cancelled'), SUM(status = 'error'), SUM(estimated),
+                   SUM(waited_ms > 0), SUM(waited_ms), SUM(status = 'timeout')
             FROM usage JOIN users u ON u.id = user_id WHERE started >= $from AND started < $to GROUP BY u.id ORDER BY u.name
             """, ("$from", from.ToUnixTimeMilliseconds()), ("$to", to.ToUnixTimeMilliseconds()));
         using var reader = command.ExecuteReader();
         var totals = new List<UsageTotal>();
         while (reader.Read())
-            totals.Add(new(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7)));
+            totals.Add(new(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7),
+                reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10)));
         return totals;
     }
 

@@ -136,7 +136,7 @@ public sealed class GatewayTests
     public async Task RequestsOverTheUsersOrTheWholeLimitAreRefused()
     {
         var release = new TaskCompletionSource();
-        await using var gateway = new Gateway(async (context, _) => { await release.Task; await Gateway.Replies(Reply)(context, ""); }, ("MaxConcurrentRequests", "2"));
+        await using var gateway = new Gateway(async (context, _) => { await release.Task; await Gateway.Replies(Reply)(context, ""); }, ("MaxConcurrentRequests", "2"), ("MaxWaitSeconds", "0"));
         using var ann = gateway.Client(gateway.AddUser("ann", concurrent: 1));
         using var bob = gateway.Client(gateway.AddUser("bob", concurrent: 5));
         async Task Reached(int n) { for (var i = 0; i < 100 && gateway.UpstreamRequests < n; i++) await Task.Delay(50); Assert.AreEqual(n, gateway.UpstreamRequests); }
@@ -153,6 +153,65 @@ public sealed class GatewayTests
         release.SetResult();
         Assert.AreEqual(HttpStatusCode.OK, (await first).StatusCode);
         Assert.AreEqual(HttpStatusCode.OK, (await second).StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await ann.PostAsync(Path, Gateway.Chat())).StatusCode);
+    }
+
+    [TestMethod]
+    public async Task ARequestOverTheLimitWaitsForItsTurn_AndTheWaitIsRecorded()
+    {
+        var release = new SemaphoreSlim(0);
+        await using var gateway = new Gateway(async (context, _) => { await release.WaitAsync(); await Gateway.Replies(Reply)(context, ""); }, ("MaxWaitingPerUser", "1"));
+        using var client = gateway.Client(gateway.AddUser(concurrent: 1));
+        var both = new[] { client.PostAsync(Path, Gateway.Chat()), client.PostAsync(Path, Gateway.Chat()) };
+        await Task.Delay(500);
+        Assert.AreEqual(1, gateway.UpstreamRequests);
+        Assert.AreEqual(HttpStatusCode.TooManyRequests, (await client.PostAsync(Path, Gateway.Chat())).StatusCode);
+        release.Release(2);
+        foreach (var response in await Task.WhenAll(both))
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        var usage = await gateway.UsageAsync(2);
+        Assert.AreEqual((2L, 1L, 0L), (usage.Requests, usage.Waited, usage.TimedOut));
+        Assert.IsGreaterThan(0, usage.WaitedMilliseconds);
+    }
+
+    [TestMethod]
+    public async Task ARequestThatWaitsTooLongIsRefusedAndCountedApart()
+    {
+        var release = new TaskCompletionSource();
+        await using var gateway = new Gateway(async (context, _) => { await release.Task; await Gateway.Replies(Reply)(context, ""); }, ("MaxWaitSeconds", "1"));
+        using var client = gateway.Client(gateway.AddUser(concurrent: 1));
+        var both = new[] { client.PostAsync(Path, Gateway.Chat()), client.PostAsync(Path, Gateway.Chat()) };
+        var refused = await await Task.WhenAny(both);
+        Assert.AreEqual(HttpStatusCode.TooManyRequests, refused.StatusCode);
+        Assert.IsNotNull(refused.Headers.RetryAfter);
+        release.SetResult();
+        await Task.WhenAll(both);
+        var usage = await gateway.UsageAsync();
+        Assert.AreEqual((1L, 1L, 1L, 0L), (usage.Requests, usage.Waited, usage.TimedOut, usage.Errors));
+    }
+
+    [TestMethod]
+    public async Task AKeyDisabledWhileItsRequestWaitsIsRefused_AndLeavingGivesUpTheTurn()
+    {
+        var release = new SemaphoreSlim(0);
+        await using var gateway = new Gateway(async (context, _) => { await release.WaitAsync(); await Gateway.Replies(Reply)(context, ""); }, ("MaxConcurrentRequests", "1"), ("MaxWaitingPerUser", "1"));
+        using var ann = gateway.Client(gateway.AddUser("ann"));
+        using var bob = gateway.Client(gateway.AddUser("bob"));
+        var running = ann.PostAsync(Path, Gateway.Chat());
+        for (var i = 0; i < 100 && gateway.UpstreamRequests < 1; i++) await Task.Delay(50);
+
+        using (var stop = new CancellationTokenSource(500))
+            await Assert.ThrowsAsync<OperationCanceledException>(() => bob.PostAsync(Path, Gateway.Chat(), stop.Token));
+        await Task.Delay(500);
+        // Only one of Bob's may wait, so this one shows that the first is gone.
+        var waiting = bob.PostAsync(Path, Gateway.Chat());
+        await Task.Delay(500);
+        Assert.IsFalse(waiting.IsCompleted);
+        gateway.Store.SetDisabled("bob", true);
+        release.Release(5);
+        Assert.AreEqual(HttpStatusCode.OK, (await running).StatusCode);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await waiting).StatusCode);
+        Assert.AreEqual(1, gateway.UpstreamRequests);
         Assert.AreEqual(HttpStatusCode.OK, (await ann.PostAsync(Path, Gateway.Chat())).StatusCode);
     }
 

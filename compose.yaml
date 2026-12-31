@@ -13,6 +13,8 @@ services:
       Gateway__UpstreamApiKey: ${UPSTREAM_API_KEY:-}
       Gateway__Models__0: ${MODEL:?set MODEL in .env}
       Gateway__MaxConcurrentRequests: ${MAX_CONCURRENT_REQUESTS:-0}
+      Gateway__MaxWaitSeconds: ${MAX_WAIT_SECONDS:-15}
+      Gateway__MaxWaitingPerUser: ${MAX_WAITING_PER_USER:-4}
       Gateway__MaxOutputTokens: ${MAX_OUTPUT_TOKENS:-0}
       Gateway__UsageRetentionDays: ${USAGE_RETENTION_DAYS:-90}
     # Lets UPSTREAM_URL name a model server on this machine as host.docker.internal.

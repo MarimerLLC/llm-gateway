@@ -46,21 +46,36 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         if (await AuthenticateAsync(context) is not { } user)
             return;
 
-        using var place = limiter.TryEnter(user.Id, user.MaxConcurrent, _options.MaxConcurrentRequests);
+        if (await IsOverDailyLimitAsync(context, user))
+            return;
+
+        (IDisposable? Place, TimeSpan? Waited) entry;
+        try
+        {
+            // The body is still unread, so a waiting request holds next to no memory.
+            entry = await limiter.EnterAsync(user.Id, user.MaxConcurrent, _options.MaxConcurrentRequests,
+                TimeSpan.FromSeconds(_options.MaxWaitSeconds), _options.MaxWaitingPerUser, context.RequestAborted);
+        }
+        catch (OperationCanceledException)
+        {
+            return;   // the user went away while waiting
+        }
+        using var place = entry.Place;
         if (place is null)
         {
-            context.Response.Headers.RetryAfter = "2";
-            await ErrorAsync(context, 429, "Too many requests at once, either yours or everyone's together. Try again shortly.", "rate_limit_exceeded");
+            await RefuseAsync(context, user, entry.Waited);
             return;
+        }
+        // The key or the day's tokens may have run out in the meantime.
+        if (entry.Waited is not null)
+        {
+            if (await AuthenticateAsync(context) is not { } current)
+                return;
+            user = current;
+            if (await IsOverDailyLimitAsync(context, user))
+                return;
         }
         var now = time.GetUtcNow();
-        var midnight = new DateTimeOffset(now.UtcDateTime.Date, TimeSpan.Zero);
-        if (user.DailyTokens > 0 && store.TokensSince(user.Id, midnight) >= user.DailyTokens)
-        {
-            context.Response.Headers.RetryAfter = ((long)Math.Ceiling((midnight.AddDays(1) - now).TotalSeconds)).ToString();
-            await ErrorAsync(context, 429, $"You have used your {user.DailyTokens:N0} tokens for today. The count starts again at midnight UTC.", "insufficient_quota");
-            return;
-        }
 
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } size)
             size.MaxRequestBodySize = _options.MaxRequestMegabytes * 1024L * 1024;
@@ -105,8 +120,36 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         }
         finally
         {
-            Record(user, request, tally, now, time.GetElapsedTime(start));
+            Record(user, request, tally, now, time.GetElapsedTime(start), entry.Waited ?? TimeSpan.Zero);
         }
+    }
+
+    /// <summary>Writes the refusal and returns true when the user has no tokens left today.</summary>
+    private async Task<bool> IsOverDailyLimitAsync(HttpContext context, User user)
+    {
+        var now = time.GetUtcNow();
+        var midnight = new DateTimeOffset(now.UtcDateTime.Date, TimeSpan.Zero);
+        if (user.DailyTokens <= 0 || store.TokensSince(user.Id, midnight) < user.DailyTokens)
+            return false;
+        context.Response.Headers.RetryAfter = ((long)Math.Ceiling((midnight.AddDays(1) - now).TotalSeconds)).ToString();
+        await ErrorAsync(context, 429, $"You have used your {user.DailyTokens:N0} tokens for today. The count starts again at midnight UTC.", "insufficient_quota");
+        return true;
+    }
+
+    private async Task RefuseAsync(HttpContext context, User user, TimeSpan? waited)
+    {
+        // Only those that waited are recorded. There can't be many, while a runaway script could be refused at once thousands of times.
+        if (waited is { } wait)
+        {
+            logger.LogInformation("Refused {User}: no place came free in {Seconds:F1} s", user.Name, wait.TotalSeconds);
+            Save(user, new(user.Id, time.GetUtcNow(), TimeSpan.Zero, "", 0, 0, 0, false, "timeout", wait));
+        }
+        else
+        {
+            logger.LogInformation("Refused {User}: too many requests at once", user.Name);
+        }
+        context.Response.Headers.RetryAfter = "2";
+        await ErrorAsync(context, 429, "Too many requests at once, either yours or everyone's together. Try again shortly.", "rate_limit_exceeded");
     }
 
     private async Task ForwardAsync(HttpContext context, ChatRequest request, Tally tally)
@@ -193,13 +236,20 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
             throw new IOException("The stream ended early.");
     }
 
-    private void Record(User user, ChatRequest request, Tally tally, DateTimeOffset started, TimeSpan duration)
+    private void Record(User user, ChatRequest request, Tally tally, DateTimeOffset started, TimeSpan duration, TimeSpan waited)
     {
         // A request the server refused or never got used nothing; one that broke off midway did.
         var estimate = !tally.Counted && (tally.Status != "error" || tally.Characters > 0);
         var usage = new UsageRecord(user.Id, started, duration, request.Model,
             estimate ? request.EstimatePromptTokens() : tally.PromptTokens, tally.CachedTokens,
-            estimate ? ChatRequest.Tokens(tally.Characters) : tally.CompletionTokens, estimate, tally.Status);
+            estimate ? ChatRequest.Tokens(tally.Characters) : tally.CompletionTokens, estimate, tally.Status, waited);
+        Save(user, usage);
+        logger.LogInformation("{User} {Model} {Status}: {Prompt} prompt ({Cached} cached), {Completion} reply{Estimated}, {Seconds:F1} s after waiting {Waited:F1} s",
+            user.Name, usage.Model, usage.Status, usage.PromptTokens, usage.CachedTokens, usage.CompletionTokens, estimate ? " (estimated)" : "", duration.TotalSeconds, waited.TotalSeconds);
+    }
+
+    private void Save(User user, UsageRecord usage)
+    {
         try
         {
             store.Record(usage);
@@ -208,8 +258,6 @@ public sealed class ChatEndpoint(Store store, Limiter limiter, IHttpClientFactor
         {
             logger.LogError(e, "Could not record usage for {User}", user.Name);
         }
-        logger.LogInformation("{User} {Model} {Status}: {Prompt} prompt ({Cached} cached), {Completion} reply{Estimated}, {Seconds:F1} s",
-            user.Name, usage.Model, usage.Status, usage.PromptTokens, usage.CachedTokens, usage.CompletionTokens, estimate ? " (estimated)" : "", duration.TotalSeconds);
     }
 
     private static Task ErrorAsync(HttpContext context, int status, string message, string code, string? parameter = null)
