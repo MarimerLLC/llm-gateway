@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/LlmGateway/LlmGateway.csproj" />
+  <Project Path="tests/LlmGateway.Tests/LlmGateway.Tests.csproj" />
+</Solution>

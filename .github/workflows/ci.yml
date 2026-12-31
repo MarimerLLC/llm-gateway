@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.x
+      - run: dotnet test LlmGateway.slnx
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image, start it and add a user
+        run: |
+          printf 'UPSTREAM_URL=http://host.docker.internal:9/v1\nMODEL=test\n' > .env
+          docker compose up -d --build
+          for i in $(seq 30); do curl -fsS localhost:4000/health && break; sleep 1; done
+          key=$(docker compose exec -T gateway dotnet LlmGateway.dll user add ci | sed -n 's/^Key for ci: //p')
+          curl -fsS -H "Authorization: Bearer $key" localhost:4000/v1/models | grep '"test"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:4000/v1/models)" = 401
+      - if: failure()
+        run: docker compose logs
